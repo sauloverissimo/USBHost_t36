@@ -56,6 +56,11 @@ void MIDIDeviceBase::init()
 	rx_tail = 0;
 	rxpipe = NULL;
 	txpipe = NULL;
+	interface_number_ = 0;
+	alt1_pending_ = false;
+	ump_mode_ = false;
+	ump_rx_have_ = 0;
+	ump_rx_need_ = 0;
 	driver_ready_for_device(this);
 }
 
@@ -94,6 +99,7 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 	const uint8_t *end = p + len;
 
 	if (p[0] != 9 || p[1] != 4) return false; // interface descriptor
+	interface_number_ = p[2]; // remember for SET_INTERFACE
 	//println("  bInterfaceClass=", p[5]);
 	//println("  bInterfaceSubClass=", p[6]);
 	bool ismidi = false;
@@ -215,8 +221,92 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 	msg_data1 = 0;
 	msg_data2 = 0;
 	msg_sysex_len = 0;
+	// MIDI 2.0: check if Alternate Setting 1 with UMP wire format follows
+	// the parsed Alt 0 block. The current pointer p sits on the next
+	// interface descriptor (the loop above breaks there). Same interface
+	// number with bAlternateSetting=1 and an MS Header CS_INTERFACE
+	// descriptor carrying bcdMSC = 0x0200 marks UMP capability per
+	// USB-MIDI v2.0 (USB-IF, May 2020).
+	if (p + 9 <= end && p[0] == 9 && p[1] == 4 &&
+	    p[2] == interface_number_ && p[3] == 1) {
+		const uint8_t *q = p + 9;
+		while (q + 7 <= end) {
+			if (q[0] == 0) break;
+			if (q[1] == 4) break; // next interface
+			if (q[1] == 0x24 && q[2] == 0x01 &&
+			    q[3] == 0x00 && q[4] == 0x02) {
+				alt1_pending_ = true;
+				break;
+			}
+			q += q[0];
+		}
+	}
+
 	// claim if either pipe created
-	return (rxpipe || txpipe);
+	if (rxpipe || txpipe) {
+		if (alt1_pending_) {
+			mk_setup(setup_alt1_, 0x01, 0x0B, 1,
+			         interface_number_, 0); // SET_INTERFACE alt 1
+			queue_Control_Transfer(dev, &setup_alt1_, NULL, this);
+		}
+		return true;
+	}
+	return false;
+}
+
+void MIDIDeviceBase::control(const Transfer_t *transfer)
+{
+	if (alt1_pending_) {
+		ump_mode_ = true;
+		alt1_pending_ = false;
+	}
+}
+
+// MIDI 2.0 UMP Specification Table 4: message size per Message Type.
+static uint8_t ump_words_for_mt(uint8_t mt)
+{
+	switch (mt) {
+	case 0x0: case 0x1: case 0x2:                               return 1;
+	case 0x3: case 0x4: case 0x8: case 0x9: case 0xA: case 0xD: return 2;
+	case 0xB: case 0xC:                                         return 3;
+	case 0x5: case 0xE: case 0xF:                               return 4;
+	default:                                                    return 1;
+	}
+}
+
+int MIDIDeviceBase::readUMP(uint32_t *words, uint8_t *count)
+{
+	if (!ump_mode_) return 0;
+	for (;;) {
+		// Same head/tail discipline as MIDI 1.0 path; in UMP mode the
+		// queue carries raw UMP words instead of CIN-packed events.
+		uint32_t head = rx_head;
+		uint32_t tail = rx_tail;
+		if (head == tail) return 0;
+		if (++tail >= rx_queue_size) tail = 0;
+		uint32_t w = rx_queue[tail];
+		rx_tail = tail;
+		if (ump_rx_have_ == 0) {
+			ump_rx_need_ = ump_words_for_mt((uint8_t)((w >> 28) & 0x0F));
+		}
+		if (ump_rx_have_ < 4) ump_rx_buf_[ump_rx_have_++] = w;
+		if (ump_rx_have_ >= ump_rx_need_) {
+			uint8_t i;
+			for (i = 0; i < ump_rx_have_; i++) words[i] = ump_rx_buf_[i];
+			*count = ump_rx_have_;
+			ump_rx_have_ = 0;
+			return 1;
+		}
+	}
+}
+
+void MIDIDeviceBase::writeUMP(const uint32_t *words, uint8_t count)
+{
+	if (!ump_mode_) return;
+	uint8_t i;
+	for (i = 0; i < count; i++) {
+		write_packed(words[i]);
+	}
 }
 
 void MIDIDeviceBase::rx_callback(const Transfer_t *transfer)
@@ -243,7 +333,8 @@ void MIDIDeviceBase::rx_data(const Transfer_t *transfer)
 	uint32_t tail = rx_tail;
 	for (uint32_t i=0; i < len; i++) {
 		uint32_t msg = rx_buffer[i];
-		if (msg) {
+		// MIDI 1.0 path filters CIN 0x0 (unused slot); UMP accepts NOOPs.
+		if (ump_mode_ || msg) {
 			if (++head >= rx_queue_size) head = 0;
 			rx_queue[head] = msg;
 		}

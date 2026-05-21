@@ -1435,10 +1435,19 @@ public:
         // type: 0xF8-0xFF - if more specific handler not configured
         handleRealTimeSystem = fptr;
     }
+    // MIDI 2.0 raw UMP I/O. When the peer device exposes Alternate Setting 1
+    // (UMP wire format per USB-MIDI 2.0, USB-IF May 2020), the driver issues
+    // SET_INTERFACE during enumeration and switches to UMP mode. Application
+    // code can query the active mode via umpMode() and exchange raw UMP
+    // packets through readUMP() / writeUMP().
+    bool umpMode(void) const { return ump_mode_; }
+    int  readUMP(uint32_t *words, uint8_t *count);
+    void writeUMP(const uint32_t *words, uint8_t count);
 protected:
     virtual bool claim(Device_t *device, int type, const uint8_t *descriptors, uint32_t len);
     virtual void disconnect();
     virtual void timer_event(USBDriverTimer *timer);
+    virtual void control(const Transfer_t *transfer);
     static void rx_callback(const Transfer_t *transfer);
     static void tx_callback(const Transfer_t *transfer);
     void rx_data(const Transfer_t *transfer);
@@ -1505,6 +1514,14 @@ private:
     Pipe_t mypipes[3] __attribute__ ((aligned(32)));
     Transfer_t mytransfers[7] __attribute__ ((aligned(32)));
     strbuf_t mystring_bufs[1];
+    // MIDI 2.0 state (USB-MIDI v2.0 Alt Setting 1, UMP wire format).
+    uint8_t interface_number_;
+    bool    alt1_pending_;
+    bool    ump_mode_;
+    setup_t setup_alt1_;
+    uint32_t ump_rx_buf_[4];
+    uint8_t  ump_rx_have_;
+    uint8_t  ump_rx_need_;
 };
 
 class MIDIDevice : public MIDIDeviceBase {
