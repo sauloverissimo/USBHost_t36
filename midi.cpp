@@ -293,12 +293,22 @@ int MIDIDeviceBase::readUMP(uint32_t *words, uint8_t *count)
 	for (;;) {
 		// Same head/tail discipline as MIDI 1.0 path; in UMP mode the
 		// queue carries raw UMP words instead of CIN-packed events.
+		__disable_irq();
+		bool packet_queued = rx_packet_queued;
 		uint32_t head = rx_head;
 		uint32_t tail = rx_tail;
+		__enable_irq();
 		if (head == tail) return 0;
 		if (++tail >= rx_queue_size) tail = 0;
 		uint32_t w = rx_queue[tail];
 		rx_tail = tail;
+		if (!packet_queued && rxpipe) {
+			uint32_t avail = (head < tail) ? tail - head - 1 : rx_queue_size - 1 - head + tail;
+			if (avail >= (uint32_t)(rx_size>>2)) {
+				rx_packet_queued = true;
+				queue_Data_Transfer(rxpipe, rx_buffer, rx_size, this);
+			}
+		}
 		if (ump_rx_have_ == 0) {
 			ump_rx_need_ = ump_words_for_mt((uint8_t)((w >> 28) & 0x0F));
 		}
