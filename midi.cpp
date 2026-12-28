@@ -221,6 +221,9 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 	msg_data1 = 0;
 	msg_data2 = 0;
 	msg_sysex_len = 0;
+	alt1_pending_ = false;
+	ump_mode_ = false;
+	ump_rx_have_ = 0;
 	// MIDI 2.0: check if Alternate Setting 1 with UMP wire format follows
 	// the parsed Alt 0 block. The current pointer p sits on the next
 	// interface descriptor (the loop above breaks there). Same interface
