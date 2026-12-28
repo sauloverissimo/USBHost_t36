@@ -266,12 +266,22 @@ void MIDIDeviceBase::control(const Transfer_t *transfer)
 static uint8_t ump_words_for_mt(uint8_t mt)
 {
 	switch (mt) {
-	case 0x0: case 0x1: case 0x2:                               return 1;
-	case 0x3: case 0x4: case 0x8: case 0x9: case 0xA: case 0xD: return 2;
-	case 0xB: case 0xC:                                         return 3;
-	case 0x5: case 0xE: case 0xF:                               return 4;
-	default:                                                    return 1;
+	case 0x3:
+	case 0x4:
+	case 0x8:
+	case 0x9:
+	case 0xA:
+		return 2;
+	case 0xB:
+	case 0xC:
+		return 3;
+	case 0x5:
+	case 0xD:
+	case 0xE:
+	case 0xF:
+		return 4;
 	}
+	return 1;
 }
 
 int MIDIDeviceBase::readUMP(uint32_t *words, uint8_t *count)
