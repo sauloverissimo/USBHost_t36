@@ -100,6 +100,7 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 
 	if (p[0] != 9 || p[1] != 4) return false; // interface descriptor
 	interface_number_ = p[2]; // remember for SET_INTERFACE
+	if (find_ump_alternate(p, end)) return false; // claimed with Alternate Setting 0
 	//println("  bInterfaceClass=", p[5]);
 	//println("  bInterfaceSubClass=", p[6]);
 	bool ismidi = false;
@@ -192,6 +193,26 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 		println("This interface is not MIDI");
 		return false;
 	}
+	alt1_pending_ = false;
+	ump_mode_ = false;
+	// MIDI 2.0: ask for Alternate Setting 1 first. No pipe is created until
+	// the device answers, so nothing is received in the MIDI 1.0 format.
+	if (find_ump_alternate(p, end)) {
+		mk_setup(setup_alt1_, 0x01, 0x0B, 1, interface_number_, 0); // SET_INTERFACE alt 1
+		if (queue_Control_Transfer(dev, &setup_alt1_, NULL, this)) {
+			rxpipe = NULL;
+			txpipe = NULL;
+			alt1_pending_ = true;
+			txtimer.start(100000); // USB 2.0, 9.2.6.4 allows 50 ms
+			return true;
+		}
+	}
+	return open_pipes(dev);
+}
+
+// create the pipes of the alternate setting in use
+bool MIDIDeviceBase::open_pipes(Device_t *dev)
+{
 	// if an IN endpoint was found, create its pipe
 	if (rx_ep && rx_size <= max_packet_size) {
 		rxpipe = new_Pipe(dev, rx_ep_type, rx_ep, 1, rx_size);
@@ -221,48 +242,57 @@ bool MIDIDeviceBase::claim(Device_t *dev, int type, const uint8_t *descriptors, 
 	msg_data1 = 0;
 	msg_data2 = 0;
 	msg_sysex_len = 0;
-	alt1_pending_ = false;
-	ump_mode_ = false;
 	ump_rx_have_ = 0;
-	// MIDI 2.0: check if Alternate Setting 1 with UMP wire format follows
-	// the parsed Alt 0 block. The current pointer p sits on the next
-	// interface descriptor (the loop above breaks there). Same interface
-	// number with bAlternateSetting=1 and an MS Header CS_INTERFACE
-	// descriptor carrying bcdMSC = 0x0200 marks UMP capability per
-	// USB-MIDI v2.0 (USB-IF, May 2020).
-	if (p + 9 <= end && p[0] == 9 && p[1] == 4 &&
-	    p[2] == interface_number_ && p[3] == 1) {
-		const uint8_t *q = p + 9;
-		while (q + 7 <= end) {
-			if (q[0] == 0) break;
-			if (q[1] == 4) break; // next interface
-			if (q[1] == 0x24 && q[2] == 0x01 &&
-			    q[3] == 0x00 && q[4] == 0x02) {
-				alt1_pending_ = true;
-				break;
-			}
-			q += q[0];
-		}
-	}
-
 	// claim if either pipe created
-	if (rxpipe || txpipe) {
-		if (alt1_pending_) {
-			mk_setup(setup_alt1_, 0x01, 0x0B, 1,
-			         interface_number_, 0); // SET_INTERFACE alt 1
-			queue_Control_Transfer(dev, &setup_alt1_, NULL, this);
-		}
-		return true;
-	}
-	return false;
+	return (rxpipe || txpipe);
 }
 
+// Check if p is Alternate Setting 1 of our interface, with UMP wire format:
+// an MS Header with bcdMSC = 0x0200 (USB-MIDI v2.0, USB-IF, May 2020). Its
+// endpoints can differ from the ones in Alternate Setting 0, so keep them.
+bool MIDIDeviceBase::find_ump_alternate(const uint8_t *p, const uint8_t *end)
+{
+	if (p + 9 > end || p[0] != 9 || p[1] != 4) return false;
+	if (p[2] != interface_number_ || p[3] != 1) return false;
+	bool ump = false;
+	alt1_rx_ep_ = 0;
+	alt1_tx_ep_ = 0;
+	for (p += 9; p + 2 <= end; p += p[0]) {
+		if (p[0] < 2 || p + p[0] > end) return false;
+		if (p[1] == 4 || p[1] == 11) break; // next interface or IAD
+		if (p[1] == 0x24 && p[0] >= 7 && p[2] == 1) {
+			ump = (p[3] == 0x00 && p[4] == 0x02);
+		} else if (p[1] == 5 && p[0] >= 7) {
+			uint16_t size = p[4] | (p[5] << 8);
+			if (size > max_packet_size) return false;
+			if ((p[2] & 0x80) && alt1_rx_ep_ == 0) {
+				alt1_rx_ep_ = p[2] & 0x0F;
+				alt1_rx_type_ = p[3];
+				alt1_rx_size_ = size;
+			} else if (!(p[2] & 0x80) && alt1_tx_ep_ == 0) {
+				alt1_tx_ep_ = p[2];
+				alt1_tx_type_ = p[3];
+				alt1_tx_size_ = size;
+			}
+		}
+	}
+	return ump && (alt1_rx_ep_ || alt1_tx_ep_);
+}
+
+// the device accepted SET_INTERFACE
 void MIDIDeviceBase::control(const Transfer_t *transfer)
 {
-	if (alt1_pending_) {
-		ump_mode_ = true;
-		alt1_pending_ = false;
-	}
+	if (!alt1_pending_) return;
+	txtimer.stop();
+	alt1_pending_ = false;
+	ump_mode_ = true;
+	rx_ep = alt1_rx_ep_;
+	rx_ep_type = alt1_rx_type_;
+	rx_size = alt1_rx_size_;
+	tx_ep = alt1_tx_ep_;
+	tx_ep_type = alt1_tx_type_;
+	tx_size = alt1_tx_size_;
+	open_pipes(device);
 }
 
 // MIDI 2.0 UMP Specification Table 4: message size per Message Type.
@@ -323,12 +353,52 @@ int MIDIDeviceBase::readUMP(uint32_t *words, uint8_t *count)
 	}
 }
 
-void MIDIDeviceBase::writeUMP(const uint32_t *words, uint8_t count)
+// Write a whole UMP message or nothing. The message is kept inside one packet,
+// USB-MIDI v2.0, 3.2.3. Returns the number of words written.
+int MIDIDeviceBase::writeUMP(const uint32_t *words, uint8_t count)
 {
-	if (!ump_mode_) return;
-	uint8_t i;
-	for (i = 0; i < count; i++) {
-		write_packed(words[i]);
+	if (!ump_mode_ || count == 0 || count > 4) return 0;
+	uint32_t begin = millis();
+	while (1) {
+		txtimer.stop();
+		__disable_irq();
+		if (!txpipe) {
+			__enable_irq();
+			return 0;
+		}
+		uint32_t tx_max = tx_size / 4;
+		uint32_t tx1 = tx1_count;
+		uint32_t tx2 = tx2_count;
+		uint32_t *buffer = NULL;
+		volatile uint8_t *buffer_count = NULL;
+		if (tx1 < tx_max && (tx2 == 0 || tx2 >= tx_max)) {
+			buffer = tx_buffer1;
+			buffer_count = &tx1_count;
+		} else if (tx2 < tx_max) {
+			buffer = tx_buffer2;
+			buffer_count = &tx2_count;
+		}
+		if (buffer) {
+			uint32_t n = *buffer_count;
+			if (n + count > tx_max) {
+				// no room for the whole message, send this packet
+				*buffer_count = tx_max;
+				queue_Data_Transfer(txpipe, buffer, n*4, this);
+				__enable_irq();
+				continue;
+			}
+			for (uint8_t i=0; i < count; i++) buffer[n++] = words[i];
+			*buffer_count = n;
+			if (n >= tx_max) {
+				queue_Data_Transfer(txpipe, buffer, tx_max*4, this);
+			}
+			__enable_irq();
+			if (n < tx_max) txtimer.start(tx_max >= 128 ? 200 : 1500);
+			return count;
+		}
+		__enable_irq();
+		// both packets are waiting for the device
+		if (millis() - begin > 40) return 0;
 	}
 }
 
@@ -400,12 +470,16 @@ void MIDIDeviceBase::disconnect()
 	// which arrived before the device disconnected.
 	rxpipe = NULL;
 	txpipe = NULL;
+	if (alt1_pending_) {
+		alt1_pending_ = false;
+		txtimer.stop();
+	}
 }
 
 
 void MIDIDeviceBase::write_packed(uint32_t data)
 {
-	if (!txpipe) return;
+	if (!txpipe || ump_mode_) return;
 	uint32_t tx_max = tx_size / 4;
 	while (1) {
 		__disable_irq();
@@ -444,14 +518,21 @@ void MIDIDeviceBase::write_packed(uint32_t data)
 
 void MIDIDeviceBase::timer_event(USBDriverTimer *timer)
 {
+	if (alt1_pending_) {
+		// no answer to SET_INTERFACE, stay with MIDI 1.0
+		alt1_pending_ = false;
+		open_pipes(device);
+		return;
+	}
+	if (!txpipe) return; // device disconnected
 	const uint32_t tx_max = tx_size / 4;
 	uint32_t tx1 = tx1_count;
-	if (tx1 > 0) {
+	if (tx1 > 0 && tx1 < tx_max) { // tx_max: already queued
 		tx1_count = tx_max;
 		queue_Data_Transfer(txpipe, tx_buffer1, tx1*4, this);
 	}
 	uint32_t tx2 = tx2_count;
-	if (tx2 > 0) {
+	if (tx2 > 0 && tx2 < tx_max) {
 		tx2_count = tx_max;
 		queue_Data_Transfer(txpipe, tx_buffer2, tx2*4, this);
 	}
@@ -509,6 +590,7 @@ void MIDIDeviceBase::send_sysex_add_term_bytes(const uint8_t *data, uint32_t len
 bool MIDIDeviceBase::read(uint8_t channel)
 {
 	uint32_t n, head, tail, avail, ch, type1, type2, b1;
+	if (ump_mode_) return false; // use readUMP()
 	__disable_irq();
 	bool packet_queued = rx_packet_queued;
 	head = rx_head;

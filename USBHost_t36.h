@@ -1439,10 +1439,12 @@ public:
     // (UMP wire format per USB-MIDI 2.0, USB-IF May 2020), the driver issues
     // SET_INTERFACE during enumeration and switches to UMP mode. Application
     // code can query the active mode via umpMode() and exchange raw UMP
-    // packets through readUMP() / writeUMP().
+    // packets through readUMP() / writeUMP(). In UMP mode read() returns
+    // false and the MIDI 1.0 send functions do nothing.
+    // writeUMP() returns the number of words written, count or 0.
     bool umpMode(void) const { return ump_mode_; }
     int  readUMP(uint32_t *words, uint8_t *count);
-    void writeUMP(const uint32_t *words, uint8_t count);
+    int  writeUMP(const uint32_t *words, uint8_t count);
 protected:
     virtual bool claim(Device_t *device, int type, const uint8_t *descriptors, uint32_t len);
     virtual void disconnect();
@@ -1453,6 +1455,8 @@ protected:
     void rx_data(const Transfer_t *transfer);
     void tx_data(const Transfer_t *transfer);
     void init();
+    bool open_pipes(Device_t *dev);
+    bool find_ump_alternate(const uint8_t *p, const uint8_t *end);
     void write_packed(uint32_t data);
     void send_sysex_buffer_has_term(const uint8_t *data, uint32_t length, uint8_t cable);
     void send_sysex_add_term_bytes(const uint8_t *data, uint32_t length, uint8_t cable);
@@ -1516,8 +1520,14 @@ private:
     strbuf_t mystring_bufs[1];
     // MIDI 2.0 state (USB-MIDI v2.0 Alt Setting 1, UMP wire format).
     uint8_t interface_number_;
-    bool    alt1_pending_;
-    bool    ump_mode_;
+    volatile bool alt1_pending_;
+    volatile bool ump_mode_;
+    uint8_t  alt1_rx_ep_;
+    uint8_t  alt1_tx_ep_;
+    uint8_t  alt1_rx_type_;
+    uint8_t  alt1_tx_type_;
+    uint16_t alt1_rx_size_;
+    uint16_t alt1_tx_size_;
     setup_t setup_alt1_;
     uint32_t ump_rx_buf_[4];
     uint8_t  ump_rx_have_;
